@@ -26,6 +26,9 @@ SLOW_KMH = 50
 FAST_KMH = 200
 TYPICAL_KMH = 110
 VERIFY_LIMIT = 8
+HIGH_CHANCE = 0.05
+GOOD_CHANCE = 0.3
+FREQUENT_SHARE = 0.2
 
 
 def log(*a):
@@ -193,11 +196,62 @@ def short(p):
     return os.path.basename(p["file"])
 
 
+def tod(local):
+    return int(local[11:13]) * 60 + int(local[14:16]) + int(local[17:19]) / 60
+
+
+def profile(code, events, usable, seen, points, days_total):
+    by_cam = collections.defaultdict(list)
+    for e in events:
+        by_cam[e[2]].append(e)
+    evidence, missed = [], []
+    for p in usable:
+        day = p["local"].strftime("%Y-%m-%d")
+        clock = p["local"].hour * 60 + p["local"].minute + p["local"].second / 60
+        best, other_days = None, set()
+        for cam, d in p["cams"]:
+            for e in by_cam.get(cam, ()):
+                if e[1][:10] == day:
+                    minutes = abs((parse_utc(e[0]) - p["utc"]).total_seconds()) / 60
+                    if consistent(d, minutes) and (not best or slack(d, minutes) < best["slack"]):
+                        best = {"slack": slack(d, minutes), "photo": short(p), "photo_time": p["local"].strftime("%Y-%m-%d %H:%M:%S"),
+                                "camera": points[cam][0], "camera_time": e[1][:19].replace("T", " "), "km": round(d, 1)}
+                else:
+                    gap = abs(tod(e[1]) - clock)
+                    if consistent(d, min(gap, 1440 - gap)):
+                        other_days.add(e[1][:10])
+        if best:
+            best["other_days_here"] = len(other_days)
+            best["chance_per_day"] = (len(other_days) + 0.5) / days_total
+            best["window_cars"] = sum(1 for c in seen if p["file"] in seen[c])
+            evidence.append(best)
+        elif sum(p["counts"].values()):
+            missed.append(short(p))
+    per_day = {}
+    for ev in evidence:
+        k = ev["photo_time"][:10]
+        if k not in per_day or ev["chance_per_day"] < per_day[k]["chance_per_day"]:
+            per_day[k] = ev
+    picked = list(per_day.values())
+    chance = None
+    if len(picked) >= 2:
+        chance = min(a["window_cars"] * math.prod(b["chance_per_day"] for b in picked if b is not a) for a in picked)
+        chance = float(f"{chance:.2g}")
+    classes = collections.Counter(e[4] for e in events if e[4])
+    return {"code": code, "link": f"{BASE}/{code}", "photos_matched": len(evidence), "days_matched": len(per_day),
+            "chance_matches": chance, "photos_missed": missed, "evidence": evidence,
+            "profile": {"detections": len(events), "days_active": len({e[1][:10] for e in events}),
+                        "cameras": len({e[2] for e in events}),
+                        "frequent": len({e[1][:10] for e in events}) / days_total > FREQUENT_SHARE,
+                        "category": classes.most_common(1)[0][0] if classes else None}}
+
+
 def main():
     ap = argparse.ArgumentParser(description="Find your car's code in the traffic.shtrack.net toll camera archive from your own geotagged photos.")
     ap.add_argument("paths", nargs="+", help="photo files or folders")
     ap.add_argument("--delay", type=float, default=4.0, help="seconds between requests to the site (default 4)")
     ap.add_argument("--json", action="store_true", help="print the result as JSON")
+    ap.add_argument("--country", default="", help="only consider cars with this plate country, for example BG")
     args = ap.parse_args()
 
     files = collect(args.paths)
@@ -247,12 +301,14 @@ def main():
 
     seen = collections.defaultdict(dict)
     for p in usable:
+        p["counts"] = {}
         for code, d in p["cams"]:
             w = dt.timedelta(minutes=window_min(d))
             body = {"cam": code, "include_cam": "", "country": "", "cls": "", "offset": 0,
                     "from_when": (p["local"] - w).strftime("%Y-%m-%dT%H:%M"),
                     "to_when": (p["local"] + w + dt.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M")}
-            hits = web.search(body).get("hits", [])
+            hits = [h for h in web.search(body).get("hits", []) if not args.country or h[4] == args.country.upper()]
+            p["counts"][code] = len(hits)
             log(f"  {short(p)}: {points[code][0]} ({code}, {d:.1f} km) -> {len(hits)} detections")
             for h in hits:
                 minutes = abs((parse_utc(h[1]) - p["utc"]).total_seconds()) / 60
@@ -280,41 +336,30 @@ def main():
     else:
         to_verify = []
 
-    months = sorted(p["local"].strftime("%Y-%m") for p in usable)
+    days_total = (end - start).days + 1
     results = []
     for code in to_verify:
-        events = web.search({"plate": code, "from": months[0], "to": months[-1], "country": "", "cls": "", "offset": 0}).get("events", [])
-        evidence = []
-        for p in usable:
-            best = None
-            for e in events:
-                if e[2] not in points:
-                    continue
-                minutes = abs((parse_utc(e[0]) - p["utc"]).total_seconds()) / 60
-                if minutes > 90:
-                    continue
-                d = km(p["lat"], p["lon"], points[e[2]][1], points[e[2]][2])
-                if d / FAST_KMH * 60 - 1 <= minutes <= d / SLOW_KMH * 60 + 3:
-                    s = slack(d, minutes)
-                    if not best or d < best["km"]:
-                        best = {"slack": s, "photo": short(p), "photo_time": p["local"].strftime("%Y-%m-%d %H:%M:%S"),
-                                "camera": points[e[2]][0], "camera_time": e[1][:19].replace("T", " "), "km": round(d, 1)}
-            if best:
-                evidence.append(best)
-        matched_days = len({e["photo_time"][:10] for e in evidence})
-        results.append({"code": code, "link": f"{BASE}/{code}", "photos_matched": len(evidence),
-                        "days_matched": matched_days, "evidence": evidence})
-        log(f"  checked {code}: fits {len(evidence)} of {len(usable)} photos")
-    results.sort(key=lambda r: (-r["days_matched"], -r["photos_matched"], sum(e["slack"] for e in r["evidence"])))
+        events = web.search({"plate": code, "from": info["months"][0], "to": info["months"][-1],
+                             "country": "", "cls": "", "offset": 0}).get("events", [])
+        r = profile(code, events, usable, seen, points, days_total)
+        results.append(r)
+        log(f"  checked {code}: fits {r['photos_matched']} of {len(usable)} photos, "
+            f"chance matches {r['chance_matches']}, active on {r['profile']['days_active']} days")
+    results.sort(key=lambda r: (r["chance_matches"] if r["chance_matches"] is not None else math.inf,
+                                -r["days_matched"], -r["photos_matched"]))
 
-    best = results[0] if results and results[0]["days_matched"] >= 2 else None
-    runner = results[1]["days_matched"] if len(results) > 1 else 0
-    if best and best["days_matched"] > runner:
-        confidence = "high" if best["days_matched"] >= 3 else "good"
-    elif best:
-        confidence = "ambiguous"
-    else:
+    ok = [r for r in results if r["days_matched"] >= 2]
+    best = ok[0] if ok else None
+    if not best:
         confidence = "none"
+    elif best["chance_matches"] > GOOD_CHANCE or (best["profile"]["frequent"] and best["days_matched"] < 3):
+        confidence = "weak"
+    elif len(ok) > 1 and ok[1]["chance_matches"] <= best["chance_matches"] * 10:
+        confidence = "ambiguous"
+    elif best["chance_matches"] <= HIGH_CHANCE and not (best["photos_missed"] and best["days_matched"] < 3):
+        confidence = "high"
+    else:
+        confidence = "good"
 
     single = []
     if not best:
@@ -324,10 +369,12 @@ def main():
                            "candidates": [{"code": c, "camera": seen[c][p["file"]]["name"],
                                            "camera_time": seen[c][p["file"]]["local"].replace("T", " ")} for c in near]})
 
-    out = {"confidence": confidence, "match": best, "other_candidates": results[1:4] if best else results[:4],
+    out = {"confidence": confidence, "match": best, "other_candidates": [r for r in results if r is not best][:3],
            "per_photo_candidates": single,
            "photos_used": [{"photo": short(p), "time": p["local"].strftime("%Y-%m-%d %H:%M:%S"), "time_basis": p["time_basis"],
-                            "lat": round(p["lat"], 5), "lon": round(p["lon"], 5)} for p in usable],
+                            "lat": round(p["lat"], 5), "lon": round(p["lon"], 5),
+                            "cameras": [{"camera": points[c][0], "id": c, "km": round(d, 1), "detections": p["counts"][c]}
+                                        for c, d in p["cams"]]} for p in usable],
            "photos_skipped": [{"photo": n, "reason": w} for n, w in skipped],
            "archive": {"from": str(start), "to": str(end)}, "requests_sent": web.requests}
 
@@ -337,13 +384,22 @@ def main():
 
     print()
     if best:
-        print(f"Car code: {best['code']}   (confidence: {confidence})")
+        label = "Possible code" if confidence == "weak" else "Car code"
+        print(f"{label}: {best['code']}   (confidence: {confidence})")
         print(f"Link:     {best['link']}")
-        print(f"Fits {best['photos_matched']} of {len(usable)} photos on {best['days_matched']} different days:")
+        print(f"Fits {best['photos_matched']} of {len(usable)} photos on {best['days_matched']} different days. "
+              f"About {best['chance_matches']} other cars would fit this well by chance.")
+        prof = best["profile"]
+        print(f"This code was seen on {prof['days_active']} days at {prof['cameras']} cameras."
+              + (" Few private cars travel that much, so chance matches are likely." if prof["frequent"] else ""))
         for e in sorted(best["evidence"], key=lambda e: e["photo_time"]):
             print(f"  {e['photo']:<22} {e['photo_time']}  ->  {e['camera']} {e['camera_time'][11:]} ({e['km']} km away)")
+        if best["photos_missed"]:
+            print(f"Not seen near: {', '.join(best['photos_missed'])}, although those cameras were working.")
+        if confidence == "weak":
+            print("Too likely to be a chance match. Add photos from motorway trips on other days.")
         if confidence == "ambiguous":
-            print("Another code fits the same number of days. Add photos from other days.")
+            print("Another code fits almost as well. Add photos from other days.")
     else:
         print("No code fits photos from 2 different days. Add photos from other trips.")
         for s in single:

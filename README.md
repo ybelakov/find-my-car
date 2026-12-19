@@ -41,6 +41,7 @@ Fits 4 of 4 photos on 4 different days:
 2. Picks the 3 nearest camera sites within 30 km.
 3. Asks the site which codes passed each camera around the photo time. The time window grows with the distance to the camera.
 4. Keeps codes that appear for photos from different days, then checks each one against its own history.
+5. Estimates how many other cars would fit this well by chance, from how often the candidate passes the same cameras at the same time of day, and marks codes that travel almost daily (taxis, vans). A match on only 2 days in busy places is reported as `weak`, not as your car.
 
 ## Privacy and fair use
 

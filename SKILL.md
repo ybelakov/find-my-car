@@ -28,7 +28,7 @@ If the user has no such photos, suggest they look in their gallery for trips: ph
 python3 scripts/find_car.py --json <files or folder>
 ```
 
-Run it from this skill's folder. It needs Python 3.9+ and `exiftool` (on macOS it can work without exiftool). If exiftool is missing, offer to install it: `brew install exiftool` or `apt install libimage-exiftool-perl`.
+Run it from this skill's folder. If the user's car has a Bulgarian plate, add `--country BG` to drop foreign cars from the search. It needs Python 3.9+ and `exiftool` (on macOS it can work without exiftool). If exiftool is missing, offer to install it: `brew install exiftool` or `apt install libimage-exiftool-perl`.
 
 The script waits 4 seconds between requests because the site limits traffic. Each photo needs up to 6 searches, so 4 photos take about 2 minutes. Tell the user how long it will take. Do not lower `--delay` and do not run several copies at once. Progress goes to stderr.
 
@@ -36,11 +36,16 @@ The script waits 4 seconds between requests because the site limits traffic. Eac
 
 Read `confidence` in the JSON:
 
-- `high` or `good`: give the code from `match.code`, the link `match.link`, and a short table from `match.evidence` (photo, photo time, camera, camera time). `good` means 2 days matched. Suggest one more photo to be sure.
+`match.chance_matches` is about how many other cars would fit the photos this well by chance. It uses the candidate's own history: how often it passes the same cameras at the same time of day. `match.profile` tells how much the code travels; `frequent: true` means it was seen on more than a fifth of all days, like a taxi, van or company car.
+
+- `high` or `good`: give the code from `match.code`, the link `match.link`, and a short table from `match.evidence` (photo, photo time, camera, camera time). Mention `chance_matches`. For `good`, suggest one more photo to be sure.
+- `weak`: a code fits 2 days, but chance could explain it (`chance_matches` above 0.3, or a frequent traveller matched on fewer than 3 days). Present it only as a possible code, say why it is weak, and ask for photos from motorway trips on other days. Ask the user to check the link against trips they remember before trusting it.
 - `ambiguous`: two codes fit equally. Ask for photos from other days and run again.
 - `none`: no code fits 2 days. List `photos_skipped` with the reasons and ask for more photos. With a single usable photo, `per_photo_candidates` lists the closest detections. Present them as candidates only.
 
-Always list skipped photos and why.
+Always list skipped photos and why. Also list photos whose cameras all show 0 `detections` in `photos_used[].cameras`: the cameras were off or missing then, so the photo could not help. If `match.photos_missed` is not empty, say the code was not seen near those photos although the cameras worked.
+
+If the user says the matched code shows trips they never made, treat it as a chance match, not their car. Do not look further into that code.
 
 Tell the user these limits in one or two sentences:
 
